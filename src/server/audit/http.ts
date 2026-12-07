@@ -1,5 +1,7 @@
 import dns from 'node:dns/promises'
 import net from 'node:net'
+import { Agent } from 'undici'
+import * as ipaddr from 'ipaddr.js'
 
 export const USER_AGENT =
 	process.env.OPENSEO_USER_AGENT ||
@@ -75,15 +77,15 @@ function inRange(ip: string, cidr: string): boolean {
 
 /** Loopback, private, link-local, multicast and reserved addresses, in IPv4 or IPv6. */
 export function isPrivateIp(ip: string): boolean {
-	if (net.isIPv4(ip)) return PRIVATE_V4.some((cidr) => inRange(ip, cidr))
-	if (!net.isIPv6(ip)) return true
-	const lower = ip.toLowerCase()
-	if (lower === '::1' || lower === '::') return true
-	const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
-	if (mapped) return isPrivateIp(mapped[1])
+	if (!net.isIP(ip)) return true
 
-	// fc00::/7 unique local, fe80::/10 link local, ff00::/8 multicast
-	return /^f[cd]/.test(lower) || /^fe[89ab]/.test(lower) || lower.startsWith('ff')
+	const address = ipaddr.process(ip)
+	if (address.range() !== 'unicast') return true
+	if (address.kind() === 'ipv4') {
+		return PRIVATE_V4.some((cidr) => inRange(address.toString(), cidr))
+	}
+
+	return (address.toByteArray()[0] & 0xe0) !== 0x20
 }
 
 const hostChecks = new Map<string, Promise<void>>()
@@ -137,6 +139,45 @@ export async function assertPublicHost(hostname: string): Promise<void> {
 		throw e
 	}
 }
+
+const auditDispatcher = new Agent({
+	connect: {
+		lookup(hostname, options, callback) {
+			dns.lookup(hostname, { all: true, verbatim: true }).then(
+				(addresses) => {
+					if (
+						addresses.length === 0 ||
+						addresses.some(({ address }) => isPrivateIp(address))
+					) {
+						callback(
+							new AuditError('The destination must resolve to public addresses.', 'private_host'),
+							'',
+							0
+						)
+						return
+					}
+
+					const candidates = addresses.filter(
+						({ family }) => !options.family || family === options.family
+					)
+					const first = candidates[0]
+					if (!first) {
+						callback(new AuditError('No matching IP address.', 'dns'), '', 0)
+						return
+					}
+
+					if (options.all) {
+						callback(null, candidates)
+						return
+					}
+
+					callback(null, first.address, first.family)
+				},
+				(error: Error) => callback(error, '', 0)
+			)
+		}
+	}
+})
 
 async function readLimited(
 	res: Response,
@@ -215,7 +256,8 @@ export async function safeFetch(
 			}
 			await assertPublicHost(url.hostname)
 			const hopStart = performance.now()
-			const res = await fetch(url, {
+			const fetchOptions: RequestInit & { dispatcher?: Agent } = {
+				dispatcher: allowPrivate() ? undefined : auditDispatcher,
 				method,
 				redirect: 'manual',
 				signal: controller.signal,
@@ -226,7 +268,8 @@ export async function safeFetch(
 					...headers,
 					...hostHeaders.get(url.hostname.toLowerCase())
 				}
-			})
+			}
+			const res = await fetch(url, fetchOptions)
 			const ttfb = performance.now() - hopStart
 			const location = res.headers.get('location')
 			if (res.status >= 300 && res.status < 400 && location) {
